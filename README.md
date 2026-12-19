@@ -85,15 +85,38 @@ uv run opentranscriber-cli "video.mp4" --model small --format srt
 * `--model`: `tiny`, `base`, `small`, `medium`, `large` (default: base).
 * `--format`: `srt` or `txt` (default: srt).
 
+### 🎧 Recordings (list & transcribe)
+
+Point OpenTranscriber at the folder where your recordings live (default `~/Recordings`,
+or set `OPENTRANSCRIBER_RECORDINGS_DIR`) to list them and transcribe one by number or name.
+
+```bash
+uv run opentranscriber-cli recordings                 # list, newest first
+uv run opentranscriber-cli recordings transcribe 1    # newest recording
+uv run opentranscriber-cli recordings transcribe call-20261218-140131 --model small --format txt
+```
+
+The list shows each file's length and status: `new`, `in progress (12/40 chunks)` or
+`transcribed (srt)`. The transcript is saved next to the audio.
+
+**Long recordings.** With VAD on (the default), the audio is split at natural silences into
+chunks of about 45 s (60 s max), transcribed one at a time, with a progress/ETA line after each
+chunk. Progress is checkpointed after every chunk: press `Ctrl+C` and run the same command again
+to resume. If the audio file is replaced under the same name, the old checkpoint is discarded
+instead of being mixed with the new audio.
+
 ## 🛠️ Development
 
 ### Project Structure
 
 ```text
-src/transcriber/
-├── gui.py       # Main GUI application (Tkinter)
-├── cli.py       # Command Line Interface logic
-├── __main__.py  # Entry point
+src/opentranscriber/
+├── gui.py          # Main GUI application (Tkinter)
+├── cli.py          # Command Line Interface (transcribe, recordings)
+├── vad.py          # VAD chunking, merge and checkpoint resume
+├── checkpoints.py  # Checkpoint paths/progress (no heavy imports)
+├── recordings.py   # Listing and resolving recordings
+├── __main__.py     # Entry point
 └── ...
 ```
 

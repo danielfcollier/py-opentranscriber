@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
 import whisper
+
+from opentranscriber.checkpoints import checkpoint_path, file_fingerprint  # noqa: F401  (checkpoint_path re-exported)
 
 # silero_vad is imported lazily inside functions so that the module can be
 # loaded in CPU-only test environments without triggering torchaudio's CUDA
@@ -76,13 +76,15 @@ def build_chunks(
     *,
     target_duration: float = 45.0,
     max_duration: float = 60.0,
-    min_duration: float = 5.0,
+    min_duration: float = 1.0,
 ) -> list[AudioChunk]:
     """
     Group VAD speech segments into chunks split at natural silence boundaries.
 
-    Targets ~45 s chunks (configurable), hard-caps at 60 s, and discards
-    results shorter than 5 s to avoid sending near-empty audio to Whisper.
+    Targets ~45 s chunks (configurable) and hard-caps at 60 s. Ranges shorter
+    than ``min_duration`` are dropped as noise; the floor is low on purpose,
+    because a short utterance isolated by a long silence ("yes", a one-line
+    question) is real speech that VAD already confirmed and must not be lost.
     """
     if not speech_segments:
         return []
@@ -213,22 +215,6 @@ class _NumpyEncoder(json.JSONEncoder):
         return super().default(obj)
 
 
-def checkpoint_path(file_path: str) -> Path:
-    """Return the checkpoint file path for a given input file.
-
-    Falls back to a location under the system temp dir when the input's
-    directory isn't writable (e.g. Program Files, a locked network share).
-    """
-    p = Path(file_path).resolve()
-    if os.access(p.parent, os.W_OK):
-        return p.with_name(p.name + ".checkpoint.json")
-
-    digest = hashlib.sha256(str(p).encode("utf-8")).hexdigest()[:16]
-    fallback_dir = Path(tempfile.gettempdir()) / "opentranscriber_checkpoints"
-    fallback_dir.mkdir(parents=True, exist_ok=True)
-    return fallback_dir / f"{p.name}.{digest}.checkpoint.json"
-
-
 def save_checkpoint(
     ckpt_path: Path,
     file_path: str,
@@ -242,6 +228,7 @@ def save_checkpoint(
     """
     data = {
         "input_file": file_path,
+        "fingerprint": file_fingerprint(file_path),
         "total_chunks": len(all_chunks),
         "vad_chunks": [{"start": c.start, "end": c.end} for c in all_chunks],
         "completed": [{"index": i, "offset": offset, "result": result} for i, (result, offset) in enumerate(completed)],
@@ -271,6 +258,9 @@ def resume_or_detect_and_chunk(
     if ckpt_path.exists():
         try:
             data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            saved_fp = data.get("fingerprint")
+            if saved_fp is not None and saved_fp != file_fingerprint(file_path):
+                raise ValueError("input file changed since the checkpoint was written")
             all_chunks = [
                 AudioChunk(
                     audio=audio[int(c["start"] * SAMPLE_RATE) : int(min(c["end"], total_duration) * SAMPLE_RATE)],

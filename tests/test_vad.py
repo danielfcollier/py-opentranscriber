@@ -43,9 +43,26 @@ class TestBuildChunks:
 
     def test_single_segment_below_min_duration_discarded(self):
         audio = _silence(60.0)
-        # 3 s < default min_duration (5 s)
-        chunks = build_chunks(audio, [{"start": 0.0, "end": 3.0}])
+        # 0.6 s < default min_duration (1 s): treated as noise
+        chunks = build_chunks(audio, [{"start": 0.0, "end": 0.6}])
         assert chunks == []
+
+    def test_short_isolated_utterance_is_kept(self):
+        audio = _silence(300.0)
+        # 3 s of speech followed by 90 s of silence used to be dropped
+        segs = [{"start": 10.0, "end": 13.0}, {"start": 103.0, "end": 140.0}]
+        chunks = build_chunks(audio, segs)
+        assert [(round(c.start), round(c.end)) for c in chunks] == [(10, 13), (103, 140)]
+
+    def test_short_utterance_at_end_of_file_is_kept(self):
+        audio = _silence(300.0)
+        segs = [{"start": 0.0, "end": 40.0}, {"start": 120.0, "end": 124.0}]
+        chunks = build_chunks(audio, segs)
+        assert [(round(c.start), round(c.end)) for c in chunks] == [(0, 40), (120, 124)]
+
+    def test_single_short_question_is_kept(self):
+        chunks = build_chunks(_silence(60.0), [{"start": 1.0, "end": 4.0}])
+        assert len(chunks) == 1
 
     def test_single_valid_segment_becomes_one_chunk(self):
         audio = _silence(60.0)
@@ -109,9 +126,9 @@ class TestBuildChunks:
 
     def test_custom_min_duration(self):
         audio = _silence(60.0)
-        # 3 s normally discarded; allow it with min_duration=2.0
-        chunks = build_chunks(audio, [{"start": 0.0, "end": 3.0}], min_duration=2.0)
-        assert len(chunks) == 1
+        # a stricter floor (the old 5 s behaviour) can still be requested explicitly
+        assert build_chunks(audio, [{"start": 0.0, "end": 3.0}], min_duration=5.0) == []
+        assert len(build_chunks(audio, [{"start": 0.0, "end": 3.0}], min_duration=2.0)) == 1
 
     def test_many_short_segments_create_expected_chunk_count(self):
         # 10 segments × 4 s each with 1 s gaps; total span = 49 s → one chunk
