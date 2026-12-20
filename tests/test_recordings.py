@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from opentranscriber import recordings
@@ -119,3 +120,41 @@ class TestHelpCommand:
         monkeypatch.setenv(recordings.ENV_DIR, str(tmp_path))
         result = runner.invoke(cli_app, ["help"])
         assert str(tmp_path) in result.output
+
+
+class TestModelInOutputName:
+    def test_writer_audio_path_embeds_model_and_engine_before_extension(self):
+        assert recordings.writer_audio_path("/r/call-1.mp3", "base", "faster").endswith("call-1.base.faster.mp3")
+        assert recordings.writer_audio_path("/r/call-1.mp3", "base").endswith("call-1.base.openai.mp3")
+
+    def test_status_lists_model_tagged_outputs(self, folder):
+        (folder / "old.base.faster.srt").write_text("1")
+        (folder / "old.small.openai.txt").write_text("t")
+        (folder / "old.srt").write_text("legacy")
+        status = {r.path.name: r.status for r in recordings.list_recordings(folder, with_duration=False)}
+        assert status["old.mp3"] == "transcribed (base.faster.srt,small.openai.txt,srt)"
+
+    def test_other_recording_with_similar_name_is_not_confused(self, folder):
+        (folder / "call-a.v2.mp3").write_bytes(b"x")  # a different recording, not an output
+        (folder / "call-a.base.openai.srt").write_text("1")
+        status = {r.path.name: r.status for r in recordings.list_recordings(folder, with_duration=False)}
+        assert status["call-a.mp3"] == "transcribed (base.openai.srt)"
+
+    def test_transcribe_media_writes_model_and_engine_in_file_name(self, folder):
+        from unittest.mock import MagicMock
+
+        from opentranscriber.cli import transcribe_media
+
+        fake = MagicMock()
+        fake.transcribe.return_value = {
+            "text": "hi",
+            "language": "en",
+            "segments": [{"start": 0.0, "end": 1.0, "text": "hi"}],
+        }
+        with (
+            patch("opentranscriber.cli.engines.get_engine", return_value=fake),
+            patch("whisper.load_audio", return_value=np.zeros(16000, dtype=np.float32)),
+        ):
+            transcribe_media(str(folder / "old.mp3"), "small", "srt", use_vad=False)
+        assert (folder / "old.small.openai.srt").exists()
+        assert not (folder / "old.srt").exists()

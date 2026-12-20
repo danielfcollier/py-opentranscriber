@@ -97,7 +97,23 @@ uv run opentranscriber-cli recordings transcribe call-20261218-140131 --model sm
 ```
 
 The list shows each file's length and status: `new`, `in progress (12/40 chunks)` or
-`transcribed (srt)`. The transcript is saved next to the audio.
+`transcribed (base.faster.srt)`. The transcript is saved next to the audio and named
+`<audio>.<model>.<engine>.<format>` (e.g. `call-20261218-140131.base.faster.srt`), so running a
+different model or engine never overwrites an earlier transcript.
+
+**Engines, models and language.** Two engines share the same models and options:
+
+```bash
+uv run opentranscriber-cli recordings transcribe 1 --model turbo --language pt            # default engine
+uv sync --extra faster                                                                    # one-time, optional
+uv run opentranscriber-cli recordings transcribe 1 --model turbo --language pt --engine faster
+```
+
+* `--engine openai` (default): openai-whisper on PyTorch.
+* `--engine faster`: faster-whisper (CTranslate2, int8). In our CPU tests it was about 1.7x-2x faster with
+  the same output quality (97% word agreement on the `medium` model).
+* `--model turbo`: large-v3-turbo, near-`large` accuracy at a fraction of the cost.
+* `--language pt`: skips per-chunk language detection (faster and more stable on short chunks).
 
 **Long recordings.** With VAD on (the default), the audio is split at natural silences into
 chunks of about 45 s (60 s max), transcribed one at a time, with a progress/ETA line after each

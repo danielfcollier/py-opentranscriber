@@ -13,10 +13,42 @@ from datetime import datetime
 from pathlib import Path
 
 from opentranscriber.checkpoints import read_progress
+from opentranscriber.engines import ENGINE_NAMES
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".mp4", ".mkv", ".webm"}
 OUTPUT_EXTENSIONS = (".srt", ".txt", ".vtt", ".tsv", ".json")
 ENV_DIR = "OPENTRANSCRIBER_RECORDINGS_DIR"
+
+
+def writer_audio_path(audio_path: str, model: str, engine: str = "openai") -> str:
+    """Name to hand to whisper's writers so the transcript is `<name>.<model>.<engine>.<ext>`.
+
+    Whisper builds the output name from the audio name minus its extension, so the
+    model and engine are embedded before the original extension:
+    `call.mp3` -> `call.base.faster.mp3` -> `call.base.faster.srt`. The file does not
+    need to exist; only the name is used.
+    """
+    p = Path(audio_path)
+    return str(p.with_name(f"{p.stem}.{model}.{engine}{p.suffix}"))
+
+
+def find_outputs(audio_path: Path) -> list[str]:
+    """Transcripts next to *audio_path*, as labels like `base.faster.srt` (or `srt` for older, unnamed ones)."""
+    labels = []
+    prefix = audio_path.stem + "."
+    for f in sorted(audio_path.parent.iterdir()):
+        if f == audio_path or not f.name.startswith(prefix):
+            continue
+        for ext in OUTPUT_EXTENSIONS:
+            if f.name.endswith(ext):
+                middle = f.name[len(prefix) : -len(ext)]
+                parts = middle.split(".")
+                # "" legacy, "base" model only, "base.faster" model + known engine. Anything
+                # else (e.g. "mp3.checkpoint" from FILE.mp3.checkpoint.json) is not a transcript.
+                if len(parts) == 1 or (len(parts) == 2 and parts[1] in ENGINE_NAMES):
+                    labels.append(f"{middle}{ext}" if middle else ext.lstrip("."))
+                break
+    return labels
 
 
 def default_dir() -> Path:
@@ -30,13 +62,13 @@ class Recording:
     size: int
     modified: datetime
     duration: float | None  # seconds, None when ffprobe is unavailable
-    outputs: list[str]  # extensions of transcripts already next to the file
+    outputs: list[str]  # transcripts already next to the file, e.g. ["base.srt"]
     progress: tuple[int, int] | None  # (done, total) chunks of an interrupted run
 
     @property
     def status(self) -> str:
         if self.outputs:
-            return "transcribed (" + ",".join(e.lstrip(".") for e in self.outputs) + ")"
+            return "transcribed (" + ",".join(self.outputs) + ")"
         if self.progress:
             return f"in progress ({self.progress[0]}/{self.progress[1]} chunks)"
         return "new"
@@ -75,7 +107,7 @@ def list_recordings(directory: Path | None = None, *, with_duration: bool = True
                 size=st.st_size,
                 modified=datetime.fromtimestamp(st.st_mtime),
                 duration=probe_duration(p) if with_duration else None,
-                outputs=[e for e in OUTPUT_EXTENSIONS if p.with_suffix(e).exists()],
+                outputs=find_outputs(p),
                 progress=read_progress(str(p)),
             )
         )

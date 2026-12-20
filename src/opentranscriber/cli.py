@@ -7,11 +7,10 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
-import whisper
 from typer.core import TyperGroup
 from whisper.utils import get_writer
 
-from opentranscriber import recordings, setup_logging
+from opentranscriber import engines, recordings, setup_logging
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +28,12 @@ class ModelSize(str, Enum):
     small = "small"
     medium = "medium"
     large = "large"
+    turbo = "turbo"
+
+
+class Engine(str, Enum):
+    openai = "openai"
+    faster = "faster"
 
 
 class OutputFormat(str, Enum):
@@ -47,7 +52,22 @@ def _version_callback(value: bool) -> None:
 
 # Annotated type aliases (gear pattern)
 InputFileArg = Annotated[Path, typer.Argument(help="Path to the audio/video file")]
-ModelOption = Annotated[ModelSize, typer.Option("--model", "-m", help="Whisper model size (default: base)")]
+ModelOption = Annotated[
+    ModelSize,
+    typer.Option("--model", "-m", help="Whisper model size (default: base; turbo = large-v3-turbo, fast and accurate)"),
+]
+EngineOption = Annotated[
+    Engine,
+    typer.Option(
+        "--engine",
+        "-e",
+        help="openai (default, PyTorch) or faster (faster-whisper int8, ~2x faster on CPU; uv sync --extra faster)",
+    ),
+]
+LanguageOption = Annotated[
+    str | None,
+    typer.Option("--language", "-l", help="Spoken language code, e.g. pt or en (default: auto-detect per chunk)"),
+]
 FormatOption = Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format (default: srt)")]
 VadOption = Annotated[
     bool, typer.Option("--vad/--no-vad", help="Voice Activity Detection (filters silence before transcription)")
@@ -91,11 +111,17 @@ def _root(version: VersionOption = None) -> None:
     """Local, privacy-focused audio/video transcription powered by Whisper."""
 
 
-def _run(path: str, model: ModelSize, format: OutputFormat, vad: bool) -> None:
+def _run(path: str, model: ModelSize, format: OutputFormat, vad: bool, engine: Engine, language: str | None) -> None:
     """Run a transcription and translate failures into clean CLI exits."""
     setup_logging()
+    # engine/language are only forwarded when they differ from the defaults
+    extra: dict = {}
+    if engine != Engine.openai:
+        extra["engine"] = engine.value
+    if language:
+        extra["language"] = language
     try:
-        transcribe_media(path, model.value, format.value, use_vad=vad)
+        transcribe_media(path, model.value, format.value, use_vad=vad, **extra)
     except KeyboardInterrupt:
         typer.echo("")  # newline after the ^C on the terminal
         if vad:
@@ -117,18 +143,20 @@ def transcribe(
     model: ModelOption = ModelSize.base,
     format: FormatOption = OutputFormat.srt,
     vad: VadOption = True,
+    engine: EngineOption = Engine.openai,
+    language: LanguageOption = None,
 ) -> None:
     """Transcribe an audio or video file."""
-    _run(str(input_file), model, format, vad)
+    _run(str(input_file), model, format, vad, engine, language)
 
 
 _HELP_TEXT = """\
 opentranscriber-cli - local, private audio/video transcription (Whisper)
 
 USAGE
-  opentranscriber-cli FILE [--model M] [--format F] [--no-vad]
+  opentranscriber-cli FILE [--model M] [--engine E] [--language L] [--format F] [--no-vad]
   opentranscriber-cli recordings [list] [--dir D]
-  opentranscriber-cli recordings transcribe REF [--model M] [--format F] [--no-vad]
+  opentranscriber-cli recordings transcribe REF [--model M] [--engine E] [--language L] ...
   opentranscriber-cli help
 
 COMMANDS
@@ -142,6 +170,8 @@ COMMANDS
 
 OPTIONS
   --model, -m   {models}   (default: base; bigger = slower and more accurate)
+  --engine, -e  {engines}   (default: openai; see ENGINES)
+  --language, -l           spoken language code, e.g. pt or en (default: auto-detect per chunk)
   --format, -f  {formats}   (default: srt)
   --vad/--no-vad           split at silences first (default: on, see LONG AUDIO)
   --dir, -d     recordings folder
@@ -153,8 +183,21 @@ RECORDINGS
   Meant for the output of `record call`. Status column:
     new                          nothing done yet
     in progress (12/40 chunks)   an interrupted run, will resume
-    transcribed (srt,txt)        transcripts found next to the audio
-  The transcript is written next to the audio file, with the same name.
+    transcribed (base.faster.srt)  transcripts found next to the audio (model.engine.format)
+  The transcript is written next to the audio, named <audio>.<model>.<engine>.<format>
+  (e.g. call-20261218-140131.base.faster.srt), so different models or engines never
+  overwrite each other.
+
+ENGINES AND MODELS
+  openai   openai-whisper on PyTorch (fp32). The default.
+  faster   faster-whisper (CTranslate2, int8). Same models and about the same text, around
+           1.7x-2x faster on CPU in our tests. Optional install: uv sync --extra faster
+  turbo    large-v3-turbo: close to `large` accuracy at a fraction of the cost; a good
+           first choice for Portuguese or other languages where `base` makes mistakes.
+  Tip: pass --language (e.g. -l pt). Without it each chunk detects the language by itself,
+  which wastes time and can flip language on short or noisy chunks.
+  Behind a corporate proxy the first model download of `faster` may need
+  HF_HUB_DISABLE_XET=1 (this tool sets it for you unless you already did).
 
 LONG AUDIO (how chunking works)
   With VAD on, a silence detector finds the speech and the audio is cut at natural
@@ -183,6 +226,7 @@ def help_cmd() -> None:
     typer.echo(
         _HELP_TEXT.format(
             models=" | ".join(m.value for m in ModelSize),
+            engines=" | ".join(e.value for e in Engine),
             formats=" | ".join(f.value for f in OutputFormat),
             folder=recordings.default_dir(),
             env=recordings.ENV_DIR,
@@ -229,6 +273,8 @@ def recordings_transcribe(
     model: ModelOption = ModelSize.base,
     format: FormatOption = OutputFormat.srt,
     vad: VadOption = True,
+    engine: EngineOption = Engine.openai,
+    language: LanguageOption = None,
 ) -> None:
     """Transcribe a recording picked from the list. The transcript is saved next to it."""
     try:
@@ -237,10 +283,18 @@ def recordings_transcribe(
         typer.secho(str(e), fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
     typer.echo(f"Recording: {path}")
-    _run(str(path), model, format, vad)
+    _run(str(path), model, format, vad, engine, language)
 
 
-def transcribe_media(file_path: str, model_type: str, output_format: str, *, use_vad: bool = True) -> None:
+def transcribe_media(
+    file_path: str,
+    model_type: str,
+    output_format: str,
+    *,
+    use_vad: bool = True,
+    engine: str = "openai",
+    language: str | None = None,
+) -> None:
     """
     Core transcription logic with optional VAD pre-processing.
     Raises exceptions on failure instead of exiting directly.
@@ -256,9 +310,10 @@ def transcribe_media(file_path: str, model_type: str, output_format: str, *, use
         ckpt = checkpoint_path(file_path)
         _, chunks, chunk_results = resume_or_detect_and_chunk(file_path, ckpt)
 
-    logger.info(f"Loading Whisper model: {model_type}...")
+    logger.info(f"Loading Whisper model: {model_type} (engine: {engine})...")
     try:
-        model = whisper.load_model(model_type)
+        stt = engines.get_engine(engine)
+        stt.load(model_type)
     except Exception as e:
         raise RuntimeError(f"Failed to load model: {e}") from e
 
@@ -276,7 +331,7 @@ def transcribe_media(file_path: str, model_type: str, output_format: str, *, use
             t0 = time.monotonic()
             for i, chunk in enumerate(chunks[start_idx:], start_idx + 1):
                 logger.info(f"Transcribing chunk {i}/{len(chunks)} [{chunk.start:.1f}s–{chunk.end:.1f}s]...")
-                r = model.transcribe(chunk.audio, fp16=False)
+                r = stt.transcribe(chunk.audio, language)
                 chunk_results.append((r, chunk.start))
                 save_checkpoint(ckpt, file_path, chunks, chunk_results)
                 done_audio += chunk.end - chunk.start
@@ -288,8 +343,9 @@ def transcribe_media(file_path: str, model_type: str, output_format: str, *, use
             result = merge_chunk_results(chunk_results)
             ckpt.unlink(missing_ok=True)
         else:
-            # fp16=False is crucial for CPU execution
-            result = model.transcribe(file_path, fp16=False)
+            import whisper
+
+            result = stt.transcribe(whisper.load_audio(file_path), language)
     except Exception as e:
         raise RuntimeError(f"Transcription failed: {e}") from e
 
@@ -297,7 +353,8 @@ def transcribe_media(file_path: str, model_type: str, output_format: str, *, use
     logger.info(f"Saving output as {output_format.upper()}...")
     try:
         writer = get_writer(output_format, output_directory)
-        writer(result, file_path)
-        logger.info(f"Success! Output saved to: {os.path.abspath(output_directory)}")
+        writer(result, recordings.writer_audio_path(file_path, model_type, engine))
+        out_name = f"{Path(file_path).stem}.{model_type}.{engine}.{output_format}"
+        logger.info(f"Success! Saved {out_name} in: {os.path.abspath(output_directory)}")
     except Exception as e:
         raise RuntimeError(f"Failed to save file: {e}") from e

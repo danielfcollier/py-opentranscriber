@@ -13,7 +13,8 @@ import whisper
 import whisper.transcribe
 from whisper.utils import get_writer
 
-from opentranscriber import setup_ffmpeg_path, setup_logging, suppress_ffmpeg_console
+from opentranscriber import engines, setup_ffmpeg_path, setup_logging, suppress_ffmpeg_console
+from opentranscriber.recordings import writer_audio_path
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +79,15 @@ class TranscriberApp:
         self.cancel_event = threading.Event()
         self.worker_thread = None
         self._active_checkpoint = None
+        self._result_model = None
+        self._result_engine = "openai"
+        self._language = None
 
         # Config
         self.model_var = tk.StringVar(value="base")
         self.format_var = tk.StringVar(value="srt")
+        self.engine_var = tk.StringVar(value="openai")
+        self.language_var = tk.StringVar(value="auto")
         self.use_vad = tk.BooleanVar(value=True)
 
         # Start with the Main Menu
@@ -120,6 +126,21 @@ class TranscriberApp:
             options_frame, textvariable=self.format_var, values=["srt", "txt"], state="readonly", width=6
         )
         self.format_menu.pack(side=tk.LEFT, padx=5)
+
+        # Second row: engine and language
+        engine_frame = tk.Frame(self.root)
+        engine_frame.pack(pady=2)
+        tk.Label(engine_frame, text="Engine:").pack(side=tk.LEFT, padx=5)
+        self.engine_menu = ttk.Combobox(
+            engine_frame, textvariable=self.engine_var, values=list(engines.ENGINE_NAMES), state="readonly", width=8
+        )
+        self.engine_menu.pack(side=tk.LEFT, padx=5)
+        tk.Label(engine_frame, text="Language:").pack(side=tk.LEFT, padx=5)
+        # editable: any Whisper language code works; "auto" detects it per chunk
+        self.language_menu = ttk.Combobox(
+            engine_frame, textvariable=self.language_var, values=["auto", "pt", "en", "es", "fr", "de", "it"], width=6
+        )
+        self.language_menu.pack(side=tk.LEFT, padx=5)
 
         # VAD Option
         vad_frame = tk.Frame(self.root)
@@ -404,6 +425,8 @@ class TranscriberApp:
         self.model_menu.config(state="disabled")
         self.format_menu.config(state="disabled")
         self.vad_check.config(state="disabled")
+        self.engine_menu.config(state="disabled")
+        self.language_menu.config(state="disabled")
 
         # Setup Progress Bar
         self.progress.pack(pady=5, before=self.status_label)
@@ -414,6 +437,10 @@ class TranscriberApp:
         self.update_status("Starting worker...", "orange")
 
         model_size = self.model_var.get()
+        self._result_model = model_size
+        self._result_engine = self.engine_var.get()
+        lang = self.language_var.get().strip().lower()
+        self._language = None if lang in ("", "auto") else lang
         self.worker_thread = threading.Thread(target=self.run_worker, args=(file_path, model_size))
         self.worker_thread.daemon = True
         self.worker_thread.start()
@@ -465,6 +492,10 @@ class TranscriberApp:
         """Warn the user when a model isn't cached yet: it can take a while to
         download (several GB for medium/large) and the UI would otherwise
         look frozen on "Loading Model..." with no explanation."""
+        if self._result_engine != "openai":
+            # faster-whisper keeps models in the Hugging Face cache, not whisper's
+            self.update_status(f"Loading Model ({model_size}, {self._result_engine})... first use downloads it", "blue")
+            return
         default_cache = os.path.join(os.path.expanduser("~"), ".cache")
         cache_dir = os.path.join(os.getenv("XDG_CACHE_HOME", default_cache), "whisper")
         url = whisper._MODELS.get(model_size)
@@ -498,8 +529,9 @@ class TranscriberApp:
             self.update_status(f"Resuming from chunk {start_idx + 1}/{len(chunks)}...", "orange")
 
         self._announce_model_loading(model_size)
-        logger.info("Worker: Loading model...")
-        model = whisper.load_model(model_size)
+        logger.info("Worker: Loading model (%s)...", self._result_engine)
+        stt = engines.get_engine(self._result_engine)
+        stt.load(model_size)
 
         if self.cancel_event.is_set():
             raise InterruptedError()
@@ -512,7 +544,7 @@ class TranscriberApp:
             self.update_status(status, "purple")
             logger.info("Worker: %s [%.1f s–%.1f s]", status, chunk.start, chunk.end)
 
-            r = model.transcribe(chunk.audio, fp16=False)
+            r = stt.transcribe(chunk.audio, self._language)
             chunk_results.append((r, chunk.start))
             save_checkpoint(ckpt, file_path, chunks, chunk_results)
 
@@ -525,8 +557,9 @@ class TranscriberApp:
     def _run_full_file(self, file_path, model_size):
         """Transcribe the entire file at once (original behaviour)."""
         self._announce_model_loading(model_size)
-        logger.info("Worker: Loading model...")
-        model = whisper.load_model(model_size)
+        logger.info("Worker: Loading model (%s)...", self._result_engine)
+        stt = engines.get_engine(self._result_engine)
+        stt.load(model_size)
 
         if self.cancel_event.is_set():
             raise InterruptedError()
@@ -545,7 +578,10 @@ class TranscriberApp:
             transcribe_module.tqdm = TkinterTqdm
 
         try:
-            return model.transcribe(file_path, fp16=False)
+            # openai-whisper decodes the path itself (and reports progress through the tqdm
+            # patch above); faster-whisper needs the decoded array (no progress callback).
+            audio = file_path if self._result_engine == "openai" else whisper.load_audio(file_path)
+            return stt.transcribe(audio, self._language)
         finally:
             transcribe_module.tqdm = original_tqdm
         # --- MONKEY PATCH END ---
@@ -562,7 +598,8 @@ class TranscriberApp:
             output_dir = os.path.dirname(self.audio_path)
 
             writer = get_writer(output_format, output_dir)
-            writer(self.transcription_result, self.audio_path)
+            model_name = self._result_model or self.model_var.get()
+            writer(self.transcription_result, writer_audio_path(self.audio_path, model_name, self._result_engine))
 
             messagebox.showinfo("Success", f"Saved to:\n{output_dir}")
 
@@ -593,6 +630,8 @@ class TranscriberApp:
             self.btn_cancel.config(state=tk.DISABLED)
             self.model_menu.config(state="readonly")
             self.format_menu.config(state="readonly")
+            self.engine_menu.config(state="readonly")
+            self.language_menu.config(state="normal")
             self.vad_check.config(state="normal")
         except Exception:
             pass
